@@ -1,0 +1,189 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # mainでは、リリースの途中で止めない
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST: 1.101.0
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rustを用意する
+        run: |
+          rustup toolchain install $RUST --profile minimal --component clippy,rustfmt
+          rustup default $RUST
+      - name: 書き方
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: テスト
+        run: cargo test --locked
+      - name: Cargo.tomlに書いた最低のバージョンで作れるか
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          oldest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$oldest" --profile minimal
+          cargo "+$oldest" build --locked --target-dir "$RUNNER_TEMP/oldest"
+      - name: 本物のエンコーダーの映像で確かめる（ffmpeg）
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends ffmpeg
+          cargo build --release --locked
+          bash tests/encoders/ffmpeg.sh
+      - name: 本物のエンコーダーの映像で確かめる（Apple純正）
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked
+          mkdir -p "$RUNNER_TEMP/movies/work"
+          swiftc -O -o "$RUNNER_TEMP/apple" tests/encoders/apple.swift
+          "$RUNNER_TEMP/apple" "$RUNNER_TEMP/movies"
+          sysctl -n machdep.cpu.brand_string hw.ncpu
+          bash tests/encoders/check.sh target/release/coldreel "$RUNNER_TEMP/movies" "$RUNNER_TEMP/movies/work"
+
+  # Cargo.tomlのバージョンが、まだリリースされていないか
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      new: ${{ steps.look.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "v$version は、もう出ています"
+          else
+            echo "new=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+  # 配るファイルを作る。出していないバージョンのときだけ
+  build:
+    needs: plan
+    if: needs.plan.outputs.new != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { file: coldreel-linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { file: coldreel-linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { file: coldreel-windows-x64.exe, os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { file: coldreel-windows-arm64.exe, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: 作る
+        env:
+          # Visual C++ の部品が入っていないWindowsでも動くようにする
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-Ctarget-feature=+crt-static' || '' }}
+        run: |
+          rustup toolchain install $RUST --profile minimal --target ${{ matrix.target }}
+          cargo +$RUST build --release --locked --target ${{ matrix.target }}
+          mkdir dist
+          cp target/${{ matrix.target }}/release/coldreel${{ runner.os == 'Windows' && '.exe' || '' }} dist/${{ matrix.file }}
+      - name: 作ったものを動かす
+        run: |
+          dist/${{ matrix.file }} --version | grep -Fx "coldreel ${{ needs.plan.outputs.new }}"
+          for f in tests/golden/*.cold; do dist/${{ matrix.file }} verify "$f"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.file }}
+          path: dist
+
+  # Mac用は、共通ワークフローで署名とAppleの公証まで行う
+  mac:
+    needs: plan
+    if: needs.plan.outputs.new != ''
+    uses: kajisho5/runway/.github/workflows/mac-notarize.yml@main
+    with:
+      name: coldreel
+      version: ${{ needs.plan.outputs.new }}
+      build: bash .github/build-mac.sh
+      products: dist/coldreel
+      package: zip
+      readme: LICENSE
+    secrets: inherit
+
+  # 公証まで済んだものを、まっさらなMacで動かす
+  mac-try:
+    needs: [plan, mac]
+    if: needs.plan.outputs.new != ''
+    strategy:
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: coldreel-notarized
+      - run: |
+          ls -l
+          unzip coldreel-${{ needs.plan.outputs.new }}.zip
+          # ブラウザーでダウンロードしたときと同じ印を付けて、開けるか確かめる
+          xattr -w com.apple.quarantine "0081;00000000;Safari;" coldreel/coldreel
+          codesign -dvv coldreel/coldreel 2>&1 | grep -E 'Authority|flags'
+          codesign --verify --strict --check-notarization -R=notarized coldreel/coldreel
+          coldreel/coldreel --version | grep -Fx "coldreel ${{ needs.plan.outputs.new }}"
+          for f in tests/golden/*.cold; do coldreel/coldreel verify "$f"; done
+
+  # mainに入って、すべての検査とビルドに合格したら、リリースする
+  release:
+    needs: [check, plan, build, mac, mac-try]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write # 出どころの証明に要る
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: coldreel-*
+          path: dist
+          merge-multiple: true
+      - name: 配るファイルをそろえる
+        run: |
+          awk -v head="## $VERSION" '/^## / { on = $0 == head; next } on' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.mdに「## $VERSION」がありません"; exit 1; }
+          cd dist
+          ls -l
+          [ "$(ls | wc -l)" = 5 ]
+          sha256sum * > ../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+      - name: リリースする
+        run: gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md

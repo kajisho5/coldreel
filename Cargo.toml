@@ -19,8 +19,3 @@ strip = true
 
 [profile.test]
 opt-level = 2
-
-[profile.prof]
-inherits = "release"
-strip = false
-debug = 1

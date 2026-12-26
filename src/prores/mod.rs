@@ -6,8 +6,8 @@ mod bits;
 mod tables;
 
 use bits::{BitReader, BitWriter, read_code};
-pub use tables::{SCAN_INTERLACED, SCAN_PROGRESSIVE};
 use tables::{DC, FIRST_DC, LEVEL, RUN};
+pub use tables::{SCAN_INTERLACED, SCAN_PROGRESSIVE};
 
 /// 1ブロックの係数。行×8＋列の順。
 pub type Block = [i16; 64];
@@ -136,10 +136,14 @@ pub fn quant_tables(header: &[u8]) -> [[u8; 64]; 2] {
         at += 64;
         t.map(|t| t.map(|v| v.max(1)))
     };
-    if flags & 2 != 0 && let Some(t) = next() {
+    if flags & 2 != 0
+        && let Some(t) = next()
+    {
         tables = [t, t];
     }
-    if flags & 1 != 0 && let Some(t) = next() {
+    if flags & 1 != 0
+        && let Some(t) = next()
+    {
         tables[1] = t;
     }
     tables
@@ -243,17 +247,29 @@ fn write_component(out: &mut Vec<u8>, blocks: &[Block], at: &[usize], scan: &[u8
         code = v;
         sign = if v == 0 { 0 } else { s };
     }
-    let (mut run, mut level, mut zeros) = (4u32, 2u32, 0u32);
-    for &z in &scan[1..] {
-        for &b in at {
-            let v = blocks[b][z as usize] as i32;
-            if v == 0 {
-                zeros += 1;
-                continue;
-            }
+    // 0でない係数の位置に印を付け、符号化する順（周波数が先、ブロックが後）に取り出す
+    let shift = at.len().trailing_zeros();
+    let mut marks = [0u64; 32];
+    let mut values = [0i16; 2048];
+    for (i, &b) in at.iter().enumerate() {
+        let block = &blocks[b];
+        for (k, &z) in scan.iter().enumerate().skip(1) {
+            let (v, pos) = (block[z as usize & 63], (k << shift | i) & 2047);
+            values[pos] = v;
+            marks[pos >> 6] |= ((v != 0) as u64) << (pos & 63);
+        }
+    }
+    let (mut run, mut level, mut next) = (4u32, 2u32, at.len() as u32);
+    for (word, &marks) in marks.iter().enumerate() {
+        let mut marks = marks;
+        while marks != 0 {
+            let pos = word as u32 * 64 + marks.trailing_zeros();
+            marks &= marks - 1;
+            let zeros = pos - next;
+            next = pos + 1;
             w.code(zeros, RUN[run.min(15) as usize]);
             run = zeros;
-            zeros = 0;
+            let v = values[pos as usize & 2047] as i32;
             let a = v.unsigned_abs();
             w.code(a - 1, LEVEL[level.min(9) as usize]);
             level = a;

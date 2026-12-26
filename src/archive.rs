@@ -77,6 +77,9 @@ type Result<T> = std::result::Result<T, Error>;
 /// 進み具合。元のファイルでの処理済みバイト数と、圧縮後のバイト数。
 pub type Progress<'a> = &'a mut dyn FnMut(u64, u64);
 
+/// 解凍したものの受け取り先。元のファイルでの範囲と、その中身。
+type Sink<'a> = &'a mut dyn FnMut(Range<u64>, Option<&[u8]>) -> io::Result<()>;
+
 /// 圧縮した結果のまとめ。
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
@@ -344,13 +347,8 @@ impl Archive {
         self.sha.as_ref()
     }
 
-    /// 全体を解凍し、順に `sink` へ渡す。壊れた範囲は `None`。戻り値は壊れた範囲。
-    fn decode(
-        &self,
-        file: &File,
-        threads: usize,
-        sink: &mut dyn FnMut(Range<u64>, Option<&[u8]>) -> io::Result<()>,
-    ) -> Result<()> {
+    /// 全体を解凍し、順に `sink` へ渡す。壊れた範囲は `None` を渡し、最後にまとめてエラーで返す。
+    fn decode(&self, file: &File, threads: usize, sink: Sink) -> Result<()> {
         let mut damaged = Vec::new();
         let mut sha = Sha256::new();
         let mut at = 0;
@@ -425,7 +423,7 @@ fn read_trailer(file: &impl ReadAt, size: u64) -> io::Result<Option<(Vec<u64>, [
     if crc32c(&b) != u32_at(&t, 40) {
         return Ok(None);
     }
-    let index = b[..count as usize * 8].chunks_exact(8).map(|p| u64_at(p, 0)).collect();
+    let index = b.as_chunks::<8>().0[..count as usize].iter().map(|&p| u64::from_le_bytes(p)).collect();
     Ok(Some((index, t[..32].try_into().unwrap())))
 }
 

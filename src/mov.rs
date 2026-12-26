@@ -147,7 +147,10 @@ fn scan(file: &impl ReadAt, len: u64) -> io::Result<Vec<Span>> {
         let mut i = 0;
         let mut jump = None;
         while i + NEED <= n {
-            if data[i + 4] == b'i' && let Some(size) = frame_size(&data[i..]) && at + (i + size) as u64 <= len {
+            if data[i + 4] == b'i'
+                && let Some(size) = frame_size(&data[i..])
+                && at + (i + size) as u64 <= len
+            {
                 out.push((at + i as u64, size as u64));
                 i += size;
                 if i + NEED > n {

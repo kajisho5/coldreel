@@ -1,27 +1,37 @@
-//! 二値の算術符号と、出現回数つきの確率。
+//! エントロピー符号（rANS）と、出現回数つきの確率。
 //!
 //! 計算はすべて整数で行う。圧縮と解凍でCPUが違っても、同じ確率にならないと解凍できないため。
 
 /// 圧縮と解凍の両方で同じ予測処理を使うための窓口。
-/// 圧縮側は渡されたビットを書いてそのまま返し、解凍側は引数を無視して読んだビットを返す。
+/// 圧縮側は渡された値を書いてそのまま返し、解凍側は引数を無視して読んだ値を返す。
 pub trait BitCoder {
     const DECODING: bool;
-    /// `p1` は「1が出る確率」（65536倍、1〜65535）。
+    /// `p1` は「1が出る確率」（65536倍、4〜65532）。
     fn bit(&mut self, bit: u32, p1: u32) -> u32;
+    /// 16択。`cdf[i]` は「iより小さい値が出る確率」（65536倍）で、必ず4以上ずつ増える。`cdf[0]` は0。
+    fn symbol(&mut self, symbol: usize, cdf: &Cdf) -> usize;
     /// 予測できないビットを、確率を使わずにそのまま並べる。`n` は32以下。
     fn raw(&mut self, value: u32, n: u32) -> u32;
+    /// 区切り。圧縮側は、ここまでをまとめて符号にする。解凍側も同じ場所で呼ぶこと。
+    fn sync(&mut self);
 }
 
-#[inline(always)]
-fn split(lo: u32, hi: u32, p1: u32) -> u32 {
-    lo + (((hi - lo) as u64 * p1 as u64) >> 16) as u32
-}
+/// 16択の累積確率。
+pub type Cdf = [u16; 16];
 
+/// rANSの状態の下限。状態は常に `LOW` 以上 `LOW << 32` 未満。
+const LOW: u64 = 1 << 31;
+
+/// 2の64乗より、倍精度の誤差の分だけ小さい値。
+const INVERSE: f64 = (1u128 << 64) as f64 * (1.0 - 1.0 / (1u64 << 50) as f64);
+
+/// rANSは後ろから順に符号化するので、区切りまで「始まりと幅」をためておく。
 pub struct Encoder {
+    /// 上位16ビットが始まり、下位16ビットが幅−1
+    steps: Vec<u32>,
+    words: Vec<u32>,
     coded: Vec<u8>,
     raw: Vec<u8>,
-    lo: u32,
-    hi: u32,
     acc: u64,
     acc_len: u32,
 }
@@ -34,12 +44,14 @@ impl Default for Encoder {
 
 impl Encoder {
     pub fn new() -> Self {
-        Encoder { coded: Vec::new(), raw: Vec::new(), lo: 0, hi: !0, acc: 0, acc_len: 0 }
+        Encoder { steps: Vec::new(), words: Vec::new(), coded: Vec::new(), raw: Vec::new(), acc: 0, acc_len: 0 }
     }
 
-    /// 出力は「算術符号の長さ（4バイト）・算術符号・そのまま並べたビット」。
+    /// 出力は「符号の長さ（4バイト）・符号・そのまま並べたビット」。
     pub fn finish(mut self) -> Vec<u8> {
-        self.coded.extend(self.lo.to_be_bytes());
+        if !self.steps.is_empty() {
+            self.sync();
+        }
         while self.acc_len > 0 {
             let n = self.acc_len.min(8);
             self.acc_len -= n;
@@ -58,18 +70,16 @@ impl BitCoder for Encoder {
 
     #[inline(always)]
     fn bit(&mut self, bit: u32, p1: u32) -> u32 {
-        let mid = split(self.lo, self.hi, p1);
-        if bit != 0 {
-            self.hi = mid;
-        } else {
-            self.lo = mid + 1;
-        }
-        while (self.lo ^ self.hi) >> 24 == 0 {
-            self.coded.push((self.hi >> 24) as u8);
-            self.lo <<= 8;
-            self.hi = self.hi << 8 | 255;
-        }
+        self.steps.push(if bit != 0 { p1 - 1 } else { p1 << 16 | (65535 - p1) });
         bit
+    }
+
+    #[inline(always)]
+    fn symbol(&mut self, symbol: usize, cdf: &Cdf) -> usize {
+        let start = cdf[symbol & 15];
+        let end = if symbol < 15 { cdf[(symbol + 1) & 15] } else { 0 };
+        self.steps.push((start as u32) << 16 | end.wrapping_sub(start).wrapping_sub(1) as u32);
+        symbol
     }
 
     #[inline(always)]
@@ -82,15 +92,36 @@ impl BitCoder for Encoder {
         }
         value
     }
+
+    fn sync(&mut self) {
+        let mut x = LOW;
+        for &s in self.steps.iter().rev() {
+            let (start, width) = ((s >> 16) as u64, (s & 65535) as u64 + 1);
+            // 割り算は遅いので、逆数を掛けて商を出し、足りなければ1を足す。
+            // 逆数は必ず小さめに作り、xは幅の2の47乗倍より小さいので、ずれは1までに収まる
+            debug_assert!(width >= 4);
+            let inverse = (INVERSE / width as i64 as f64) as i64 as u64;
+            if x >= width << 47 {
+                self.words.push(x as u32);
+                x >>= 32;
+            }
+            let quotient = ((x as u128 * inverse as u128) >> 64) as u64;
+            let rest = x - quotient * width;
+            let short = (rest >= width) as u64;
+            x += ((quotient + short) << 16) - (quotient + short) * width + start;
+        }
+        self.words.extend([x as u32, (x >> 32) as u32]);
+        self.coded.extend(self.words.iter().rev().flat_map(|w| w.to_le_bytes()));
+        self.steps.clear();
+        self.words.clear();
+    }
 }
 
 /// 足りない分は0として読む。壊れた入力でも止まらず、違いは呼び出し側のCRCで見つける。
 pub struct Decoder<'a> {
+    x: u64,
     coded: &'a [u8],
     pos: usize,
-    lo: u32,
-    hi: u32,
-    code: u32,
     raw: &'a [u8],
     raw_pos: usize,
 }
@@ -99,26 +130,24 @@ impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Option<Self> {
         let n = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
         let body = &data[4..];
-        let mut d = Decoder {
-            coded: body.get(..n)?,
-            pos: 0,
-            lo: 0,
-            hi: !0,
-            code: 0,
-            raw: &body[n..],
-            raw_pos: 0,
-        };
-        for _ in 0..4 {
-            d.code = d.code << 8 | d.next_byte();
-        }
+        let mut d = Decoder { x: 0, coded: body.get(..n)?, pos: 0, raw: &body[n..], raw_pos: 0 };
+        d.sync();
         Some(d)
     }
 
     #[inline(always)]
-    fn next_byte(&mut self) -> u32 {
-        let b = self.coded.get(self.pos).copied().unwrap_or(0);
-        self.pos += 1;
-        b as u32
+    fn word(&mut self) -> u64 {
+        let w = self.coded.get(self.pos..self.pos + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        self.pos += 4;
+        w as u64
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, start: u32, width: u32) {
+        self.x = (self.x >> 16) * width as u64 + (self.x as u32 & 65535).wrapping_sub(start) as u64;
+        if self.x < LOW {
+            self.x = self.x << 32 | self.word();
+        }
     }
 
     /// 書かれた量を大きく超えて読んだか。でたらめな入力を早めに打ち切るために使う。
@@ -132,19 +161,22 @@ impl BitCoder for Decoder<'_> {
 
     #[inline(always)]
     fn bit(&mut self, _: u32, p1: u32) -> u32 {
-        let mid = split(self.lo, self.hi, p1);
-        let bit = (self.code <= mid) as u32;
-        if bit != 0 {
-            self.hi = mid;
-        } else {
-            self.lo = mid + 1;
-        }
-        while (self.lo ^ self.hi) >> 24 == 0 {
-            self.lo <<= 8;
-            self.hi = self.hi << 8 | 255;
-            self.code = self.code << 8 | self.next_byte();
-        }
-        bit
+        let bit = (self.x as u32 & 65535) < p1;
+        let (start, width) = if bit { (0, p1) } else { (p1, 65536 - p1) };
+        self.advance(start, width);
+        bit as u32
+    }
+
+    #[inline(always)]
+    fn symbol(&mut self, _: usize, cdf: &Cdf) -> usize {
+        let at = self.x as u16;
+        // 昇順なので、`at` 以下の印は下の桁に隙間なく並ぶ
+        let below = (0..16).fold(0u16, |m, i| m | ((cdf[i] <= at) as u16) << i);
+        let s = below.trailing_ones() as usize - 1;
+        let start = cdf[s & 15];
+        let end = if s < 15 { cdf[(s + 1) & 15] } else { 0 };
+        self.advance(start as u32, end.wrapping_sub(start).wrapping_sub(1) as u32 + 1);
+        s
     }
 
     #[inline(always)]
@@ -160,6 +192,11 @@ impl BitCoder for Decoder<'_> {
         let v = (word << (self.raw_pos & 7)) >> (64 - n);
         self.raw_pos += n as usize;
         v as u32
+    }
+
+    fn sync(&mut self) {
+        self.x = self.word() << 32;
+        self.x |= self.word();
     }
 }
 
@@ -217,7 +254,7 @@ mod tests {
         };
         let plan: Vec<(u32, u32, u32)> = (0..50_000)
             .map(|i| match i % 5 {
-                0 => (0, next() & 1, [1, 24, 30_000, 65_511, 65_535][next() as usize % 5]),
+                0 => (0, next() & 1, [4, 24, 30_000, 65_511, 65_532][next() as usize % 5]),
                 1 => (1, 0, 0),
                 2 => (32, next() << 8 ^ next(), 0),
                 _ => {
@@ -229,7 +266,11 @@ mod tests {
             .collect();
         let mut e = Encoder::new();
         for &(n, v, p) in &plan {
-            if n == 0 { e.bit(v, p) } else { e.raw(v, n) };
+            if n == 0 {
+                e.bit(v, p)
+            } else {
+                e.raw(v, n)
+            };
         }
         let out = e.finish();
         let mut d = Decoder::new(&out).unwrap();
