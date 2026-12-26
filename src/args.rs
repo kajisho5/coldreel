@@ -84,7 +84,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             let output = match output {
                 Some(o) => o,
                 None if input.extension().is_some_and(|e| e == EXT) => input.with_extension(""),
-                None => return Err(format!("名前が .{EXT} で終わっていません。-o で出力するファイルの名前を指定してください")),
+                None => {
+                    return Err(format!(
+                        "名前が .{EXT} で終わっていません。-o で出力するファイルの名前を指定してください"
+                    ));
+                }
             };
             Command::Unpack { input, output, threads }
         }
@@ -113,10 +117,19 @@ mod tests {
 
     #[test]
     fn refuses_mistakes() {
-        for line in ["paku a", "pack", "pack a b", "unpack a", "verify --small a", "info --threads 2 a", "pack a -o", "pack a --threads 0"] {
+        for line in [
+            "paku a",
+            "pack",
+            "pack a b",
+            "unpack a",
+            "verify --small a",
+            "info --threads 2 a",
+            "pack a -o",
+            "pack a --threads 0",
+        ] {
             assert!(p(line).is_err(), "{line}");
         }
         assert_eq!(p(""), Ok(Command::Help));
-        assert_eq!(p("pack -- -x.mov").is_ok(), true);
+        assert!(p("pack -- -x.mov").is_ok());
     }
 }

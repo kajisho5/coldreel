@@ -75,11 +75,16 @@ mod tests {
     fn keeps_order_for_any_number_of_threads() {
         for threads in [1, 2, 3, 7, 16] {
             let mut got = Vec::new();
-            let r: Result<(), ()> = ordered(100, threads, |i| i * i, |i, v| {
-                assert_eq!(v, Some(i * i));
-                got.push(i);
-                Ok(())
-            });
+            let r: Result<(), ()> = ordered(
+                100,
+                threads,
+                |i| i * i,
+                |i, v| {
+                    assert_eq!(v, Some(i * i));
+                    got.push(i);
+                    Ok(())
+                },
+            );
             assert!(r.is_ok() && got.iter().copied().eq(0..100));
         }
     }

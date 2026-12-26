@@ -5,7 +5,7 @@
 //! 1. フレーム数
 //! 2. フレームごとの「直前にある、映像以外のバイト数」と「フレームの長さ」
 //! 3. 映像以外のバイト（音声や、読み解けなかったフレーム）
-//! 4. 算術符号
+//! 4. エントロピー符号
 //!
 //! 数は7ビットずつの可変長で書く。最後のフレームより後ろの長さは、チャンク全体の長さから求める。
 
@@ -85,37 +85,42 @@ pub struct Packed {
 /// 圧縮したらその場で解凍し、元と1バイトずつ比べる。違えば縮めずに入れる。
 pub fn pack(data: &[u8], frames: &[(usize, usize)], mode: Mode) -> Packed {
     let raw = |skipped| Packed { kind: Kind::Raw, payload: Vec::new(), frames: 0, skipped };
-    let mut parsed = Vec::with_capacity(frames.len());
-    for &(at, len) in frames {
-        let Some(size) = data.get(at..at + len).and_then(frame_size).filter(|&n| n <= len) else { continue };
-        if let Some(f) = Frame::parse(&data[at..at + size]) {
-            parsed.push((at, size, f));
-        }
-    }
-    let skipped = frames.len() - parsed.len();
-    if parsed.is_empty() {
-        return raw(skipped);
-    }
-
-    let (mut payload, mut others): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
-    let count = parsed.len();
-    put_number(&mut payload, count);
-    let mut end = 0;
+    let (mut plan, mut others): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    let (mut count, mut end) = (0, 0);
     let mut session = Session::new(mode);
     let mut coder = Encoder::new();
-    for (at, size, frame) in parsed {
-        put_number(&mut payload, at - end);
-        put_number(&mut payload, size);
+    for &(at, len) in frames {
+        let Some(size) = data.get(at..at + len).and_then(frame_size).filter(|&n| n <= len) else { continue };
+        let Some(frame) = Frame::parse(&data[at..at + size]) else { continue };
+        put_number(&mut plan, at - end);
+        put_number(&mut plan, size);
         others.extend(&data[end..at]);
         end = at + size;
+        count += 1;
         session.encode(&mut coder, frame);
     }
+    let skipped = frames.len() - count;
+    if count == 0 {
+        return raw(skipped);
+    }
+    drop(session);
     others.extend(&data[end..]);
+    let mut payload = Vec::new();
+    put_number(&mut payload, count);
+    payload.extend(plan);
     payload.extend(others);
     payload.extend(coder.finish());
 
     let kind = Kind::from(mode);
-    if payload.len() >= data.len() || unpack(kind, &payload, data.len()).as_deref() != Some(data) {
+    let mut rest = data;
+    let same = unpack_to(kind, &payload, data.len(), &mut |part| match rest.strip_prefix(part) {
+        Some(r) => {
+            rest = r;
+            true
+        }
+        None => false,
+    });
+    if payload.len() >= data.len() || same.is_none() || !rest.is_empty() {
         return raw(frames.len());
     }
     Packed { kind, payload, frames: count, skipped }
@@ -126,8 +131,18 @@ pub fn unpack(kind: Kind, payload: &[u8], len: usize) -> Option<Vec<u8>> {
     if len > MAX_LEN {
         return None;
     }
+    let mut out = Vec::with_capacity(len);
+    unpack_to(kind, payload, len, &mut |part| {
+        out.extend(part);
+        true
+    })?;
+    Some(out)
+}
+
+/// 解凍したものを、少しずつ `sink` に渡す。壊れているか、`sink` がfalseを返したらNone。
+fn unpack_to(kind: Kind, payload: &[u8], len: usize, sink: &mut dyn FnMut(&[u8]) -> bool) -> Option<()> {
     let Some(mode) = kind.mode() else {
-        return (payload.len() == len).then(|| payload.to_vec());
+        return (payload.len() == len && sink(payload)).then_some(());
     };
     let mut rest = payload;
     let count = take_number(&mut rest)?;
@@ -143,22 +158,20 @@ pub fn unpack(kind: Kind, payload: &[u8], len: usize) -> Option<Vec<u8>> {
             return None;
         }
     }
-    let others = rest.get(..len - video)?;
+    let mut others = rest.get(..len - video)?;
     let mut coder = Decoder::new(&rest[len - video..])?;
     let mut session = Session::new(mode);
-    let mut out = Vec::with_capacity(len);
-    let mut used = 0;
+    let mut frame = Vec::new();
     for (gap, size) in plan {
-        out.extend(&others[used..used + gap]);
-        used += gap;
-        let start = out.len();
-        session.decode(&mut coder, &mut out, size)?;
-        if out.len() - start != size || coder.overrun() {
+        let (before, after) = others.split_at_checked(gap)?;
+        others = after;
+        frame.clear();
+        session.decode(&mut coder, &mut frame, size)?;
+        if frame.len() != size || coder.overrun() || !sink(before) || !sink(&frame) {
             return None;
         }
     }
-    out.extend(&others[used..]);
-    Some(out)
+    sink(others).then_some(())
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 mod fast;
 mod small;
 
-use crate::coder::{BitCoder, Counter, clamp_p};
+use crate::coder::{BitCoder, Cdf, Counter, clamp_p};
 use crate::prores::{Block, Frame, Picture, Plane, Slice, ZERO_BLOCK, empty_planes, places, quant_tables, shapes};
 
 /// 圧縮の方式。
@@ -70,20 +70,20 @@ struct Site<'a> {
     edges: &'a EdgeWeights,
 }
 
-/// 8点DCTの、端の画素での各周波数の値（512倍）。
-const EDGE: [i32; 8] = [181, 251, 237, 213, 181, 142, 98, 50];
+/// 8点DCTの、端の画素での各周波数の値（256倍）。量子化の表を掛けても16ビットに収まる。
+const EDGE: [i16; 8] = [91, 126, 118, 106, 91, 71, 49, 25];
 
 /// 端の値に量子化の表を掛けたもの。
 struct EdgeWeights {
-    row: [i32; 64],
-    col: [i32; 64],
+    row: [i16; 64],
+    col: [i16; 64],
 }
 
 impl EdgeWeights {
     fn new(quant: &[u8; 64]) -> Self {
         EdgeWeights {
-            row: std::array::from_fn(|z| EDGE[z & 7] * quant[z] as i32),
-            col: std::array::from_fn(|z| EDGE[z >> 3] * quant[z] as i32),
+            row: std::array::from_fn(|z| EDGE[z & 7] * quant[z] as i16),
+            col: std::array::from_fn(|z| EDGE[z >> 3] * quant[z] as i16),
         }
     }
 }
@@ -106,7 +106,7 @@ impl Edges {
                 let (b, w) = (&s.left.block[r * 8..r * 8 + 8], &s.edges.row[r * 8..r * 8 + 8]);
                 let mut e = 0i32;
                 for t in (0..8).step_by(2) {
-                    e = e.wrapping_add(b[t] as i32 * w[t]).wrapping_sub(b[t + 1] as i32 * w[t + 1]);
+                    e = e.wrapping_add(b[t] as i32 * w[t] as i32).wrapping_sub(b[t + 1] as i32 * w[t + 1] as i32);
                 }
                 *sum = ((e as i64 * s.left.ratio as i64) >> 8) as i32;
             }
@@ -115,7 +115,7 @@ impl Edges {
             for t in 0..8 {
                 let (b, w) = (&s.up.block[t * 8..t * 8 + 8], &s.edges.col[t * 8..t * 8 + 8]);
                 for (sum, (&b, &w)) in col.iter_mut().zip(b.iter().zip(w)) {
-                    let v = b as i32 * w;
+                    let v = b as i32 * w as i32;
                     *sum = if t & 1 == 0 { sum.wrapping_add(v) } else { sum.wrapping_sub(v) };
                 }
             }
@@ -129,8 +129,8 @@ impl Edges {
     /// 位置 `z` の係数が `v` だと分かった。
     #[inline(always)]
     fn settle(&mut self, w: &EdgeWeights, z: usize, v: i32) {
-        self.row[z >> 3] = self.row[z >> 3].wrapping_sub(v.wrapping_mul(w.row[z]));
-        self.col[z & 7] = self.col[z & 7].wrapping_sub(v.wrapping_mul(w.col[z]));
+        self.row[z >> 3] = self.row[z >> 3].wrapping_sub(v.wrapping_mul(w.row[z] as i32));
+        self.col[z & 7] = self.col[z & 7].wrapping_sub(v.wrapping_mul(w.col[z] as i32));
     }
 
     /// 仮に置いていたDC `guess` を取り消し、境目から求め直す。隣がなければNone。
@@ -396,10 +396,14 @@ fn side_info<C: BitCoder>(f: &mut Flags, c: &mut C, p: &mut Picture, prev: Optio
         }
         if p.shape.alpha {
             f.bytes(c, F_ALPHA, &mut s.alpha, prev.map(|q| &q.slices[i].alpha[..]));
+            c.sync();
         }
         f.bytes(c, F_EXTRA, &mut s.extra, before.map(|b| &b.extra[..]));
     }
 }
+
+/// 符号の区切りを置く間隔（ブロックの段数）。広げると少し縮むが、メモリを使う。
+const SYNC_ROWS: usize = 16;
 
 /// マクロブロックごとの量子化の値。
 fn quant_map(p: &Picture) -> Vec<u32> {
@@ -465,7 +469,9 @@ fn walk<C: BitCoder, M: BlockModel>(
                 };
                 let known = if C::DECODING { ZERO_BLOCK } else { blocks[i] };
                 if let Some(before) = before {
-                    let ctx = site.seen_left.same as usize + 2 * site.seen_up.same as usize + 4 * site.seen_prev.same as usize;
+                    let ctx = site.seen_left.same as usize
+                        + 2 * site.seen_up.same as usize
+                        + 4 * site.seen_prev.same as usize;
                     if flags.bit(c, F_BLOCK_SAME + 8 * comp + ctx, (known == *before) as u32) != 0 {
                         seen[i] = Seen { same: true, ..site.seen_prev };
                         plane.blocks[i] = *before;
@@ -475,6 +481,9 @@ fn walk<C: BitCoder, M: BlockModel>(
                 let (block, now) = model.block(c, &site, &known);
                 seen[i] = now;
                 plane.blocks[i] = block;
+            }
+            if y % SYNC_ROWS == SYNC_ROWS - 1 {
+                c.sync();
             }
         }
     }

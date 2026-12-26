@@ -1,9 +1,9 @@
 mod args;
 
 use args::Command;
+use coldreel::Mode;
 use coldreel::archive::{self, Archive, Error};
 use coldreel::hash::hex;
-use coldreel::Mode;
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -37,7 +37,11 @@ fn run(command: Command) -> Result<(), Error> {
             println!("{} → {}（{}）", size(s.original), size(s.packed), saved(s.original, s.packed));
             println!("解凍して、元のファイルと一致することを確かめました");
             if s.skipped > 0 {
-                println!("{}フレームのうち{}フレームは、読み解けないため縮めていません", s.frames + s.skipped, s.skipped);
+                println!(
+                    "{}フレームのうち{}フレームは、読み解けないため縮めていません",
+                    s.frames + s.skipped,
+                    s.skipped
+                );
             }
             println!("{}", output.display());
         }

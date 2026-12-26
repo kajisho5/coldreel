@@ -4,8 +4,8 @@ use super::*;
 
 /// ロジスティック関数の、128刻みの値（12ビット）。
 const KNOTS: [u32; 33] = [
-    1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607,
-    3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094,
+    1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901,
+    3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094,
 ];
 
 const fn squash_table() -> [u16; 4096] {
@@ -48,33 +48,37 @@ fn squash(x: i32) -> u32 {
     clamp_p(SQUASH[(x.clamp(-2048, 2047) + 2048) as usize] as u32, 24)
 }
 
-/// 混ぜる重み。
+/// 混ぜる重み（8192倍）。最後の1つは、文脈によらない偏りに使う。
+///
+/// 16ビットの範囲で計算する（8個ずつまとめて計算できて速い）。
 #[derive(Clone, Copy)]
-struct Weights<const N: usize> {
-    w: [i32; N],
-    bias: i32,
-}
+struct Weights<const N: usize>([i16; N]);
 
 impl<const N: usize> Weights<N> {
-    const START: Self = Weights { w: [18_340; N], bias: 0 };
+    const START: Self = {
+        let mut w = [2292; N];
+        w[N - 1] = 0;
+        Weights(w)
+    };
 
     #[inline(always)]
-    fn dot(&self, x: &[i32; N]) -> i32 {
-        let sum: i64 = x.iter().zip(&self.w).map(|(&x, &w)| x as i64 * w as i64).sum();
-        ((sum + 256 * self.bias as i64) >> 16) as i32
+    fn dot(&self, x: &[i16; N]) -> i32 {
+        let sum: i32 = x.iter().zip(&self.0).map(|(&x, &w)| x as i32 * w as i32).sum();
+        sum >> 13
     }
 
     #[inline(always)]
-    fn learn(&mut self, x: &[i32; N], bit: u32, p: u32) {
-        let err = (((bit << 16) as i32 - p as i32) * 3) >> 3;
-        for (w, &x) in self.w.iter_mut().zip(x) {
-            *w += (x * err + (1 << 13)) >> 14;
+    fn learn(&mut self, x: &[i16; N], bit: u32, p: u32) {
+        let err = (((bit << 16) as i32 - p as i32) * 3) >> 6;
+        let mut w = self.0;
+        for (w, &x) in w.iter_mut().zip(x) {
+            *w = w.saturating_add(((x as i32 * err + (1 << 13)) >> 14) as i16);
         }
-        self.bias += (256 * err + (1 << 13)) >> 14;
+        self.0 = w;
     }
 }
 
-/// N個の文脈の確率の表と、2組の重み。
+/// N−1個の文脈の確率の表と、2組の重み。
 struct Mixer<const N: usize> {
     /// 文脈ごとに、判断の段階の数だけ確率を並べたもの
     counters: Vec<Counter>,
@@ -84,7 +88,7 @@ struct Mixer<const N: usize> {
 }
 
 impl<const N: usize> Mixer<N> {
-    /// `sizes` は、各文脈の種類の数。
+    /// `sizes` は、各文脈の種類の数。最後は偏りの分なので0。
     fn new(sizes: [usize; N], by_step: usize, by_place: usize) -> Self {
         let mut offsets = [0; N];
         let mut total = 0;
@@ -102,15 +106,18 @@ impl<const N: usize> Mixer<N> {
 
     #[inline(always)]
     fn bit<C: BitCoder>(&mut self, c: &mut C, ctx: &[usize; N], step: usize, place: usize, bit: u32) -> u32 {
+        let mut x = [256i16; N];
         let at: [usize; N] = std::array::from_fn(|i| self.offsets[i] + ctx[i]);
-        let x: [i32; N] = std::array::from_fn(|i| STRETCH[(self.counters[at[i]].p() >> 4) as usize] as i32);
+        for (x, &at) in x[..N - 1].iter_mut().zip(&at) {
+            *x = STRETCH[(self.counters[at].p() >> 4) as usize];
+        }
         let (w1, w2) = (&mut self.by_step[step], &mut self.by_place[place]);
         let (s1, s2) = (w1.dot(&x), w2.dot(&x));
         let bit = c.bit(bit, squash((s1 + s2) >> 1));
         w1.learn(&x, bit, squash(s1));
         w2.learn(&x, bit, squash(s2));
-        for i in at {
-            self.counters[i].update(bit, 250);
+        for &at in &at[..N - 1] {
+            self.counters[at].update(bit, 250);
         }
         bit
     }
@@ -120,14 +127,14 @@ impl<const N: usize> Mixer<N> {
 const STEPS: usize = 40;
 /// 高い周波数ほど大きい帯の番号。
 const BAND: [usize; 15] = [0, 1, 2, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 7];
-const AC: [usize; 11] = [2048, 2048, 1458, 2304, 2048, 2048, 1152, 2048, 2305, 4096, 4608];
-const DC: [usize; 7] = [32, 32, 512, 162, 128, 32, 512];
+const AC: [usize; 12] = [2048, 2048, 1458, 2304, 2048, 2048, 1152, 2048, 2305, 4096, 4608, 0];
+const DC: [usize; 8] = [32, 32, 512, 162, 128, 32, 512, 0];
 
 pub struct Small {
-    ac: Mixer<11>,
-    dc: Mixer<7>,
-    last: Mixer<7>,
-    sign: Mixer<7>,
+    ac: Mixer<12>,
+    dc: Mixer<8>,
+    last: Mixer<8>,
+    sign: Mixer<8>,
     dc_sign: Flags,
 }
 
@@ -136,8 +143,8 @@ impl Small {
         Small {
             ac: Mixer::new(AC.map(|n| n * STEPS), 2 * STEPS, 40 * STEPS),
             dc: Mixer::new(DC.map(|n| n * STEPS), 2 * STEPS, 2 * STEPS),
-            last: Mixer::new([2048, 2048, 4096, 1024, 1024, 1024, 64].map(|n| n * 2), 128, 128),
-            sign: Mixer::new([1728, 576, 576, 729, 72, 648, 3], 8, 81),
+            last: Mixer::new([2048, 2048, 4096, 1024, 1024, 1024, 64, 0].map(|n| n * 2), 128, 128),
+            sign: Mixer::new([1728, 576, 576, 729, 72, 648, 3, 0], 8, 81),
             dc_sign: Flags::new(27),
         }
     }
@@ -145,7 +152,7 @@ impl Small {
     fn last<C: BitCoder>(&mut self, c: &mut C, s: &Site, last: usize) -> usize {
         let (l, u) = (s.seen_left.last as usize, s.seen_up.last as usize);
         let (around, before) = ((l + u).div_ceil(2), if s.prev.is_some() { s.seen_prev.last as usize } else { 0 });
-        let base = [around / 2, before / 2, around / 8 * 8 + before / 8, l / 4, u / 4, s.q.min(15) as usize, 0];
+        let base = [around / 2, before / 2, around / 8 * 8 + before / 8, l / 4, u / 4, s.q.min(15) as usize, 0, 0];
         let mut n = 1usize;
         for j in (0..6).rev() {
             let ctx = base.map(|b| (b * 64 + n) * 2 + s.chroma);
@@ -205,6 +212,8 @@ impl BlockModel for Small {
         let mut edges = Edges::new(s);
         edges.settle(s.edges, 0, first);
 
+        // 前のフレームは、DCの予測が当たっている場所ほど重く見る
+        let weight = if guess.miss[1] < guess.miss[0] { 5 } else { 3 };
         let ch = s.chroma;
         let mut sizes = [0u32; 100];
         let (mut count, mut total) = (0u32, 0u32);
@@ -218,11 +227,11 @@ impl BlockModel for Small {
             let around = (scaled(s.left) * 3 + scaled(s.up) * 3 + scaled(s.up_left) + scaled(s.up_right)) / 8;
             let before = s.prev.map_or(around, scaled);
             let cross = s.cross[z].unsigned_abs() as u32 * 4;
-            let all = (around * 2 + inside * 4 / 3 + before) / 4;
+            let all = (around * 2 + before * weight + inside * 6) / 14;
             let band = BAND[fx + fy];
             let spot = ch * 64 + z;
-            let by_row = edges.row[fy].saturating_mul(4) / s.edges.row[z];
-            let by_col = edges.col[fx].saturating_mul(4) / s.edges.col[z];
+            let by_row = edges.row[fy].saturating_mul(4) / s.edges.row[z] as i32;
+            let by_col = edges.col[fx].saturating_mul(4) / s.edges.col[z] as i32;
             // 前のフレームでは、まだ符号化していない右と下も見える
             let ahead = s.prev.and_then(|p| {
                 let there = [s.prev_right, s.prev_down];
@@ -243,6 +252,7 @@ impl BlockModel for Small {
                 ahead.map_or(2304, |a| ((ch * 8 + band) * 16 + level16(a)) * 9 + level9(before)),
                 (count.min(15) as usize * 8 + band) * 16 + level16(total * 4 / (count + 1)) + 2048 * ch,
                 (s.q.min(31) as usize * 8 + band) * 9 + level9(all * 2) + 2304 * ch,
+                0,
             ];
             let v = known[z] as i32;
             let place = band + 8 * (level9(all) / 2);
@@ -275,6 +285,7 @@ impl BlockModel for Small {
                 (sign3(prev) * 3 + close) * 8 + band,
                 ((s.comp * 3 + sign3(other)) * 9 + level9(cross)) * 8 + band,
                 s.comp,
+                0,
             ];
             let negative = self.sign.bit(c, &ctx, band, row * 9 + col, (v < 0) as u32) != 0;
             let v = if negative { -(size as i32) } else { size as i32 };
@@ -299,6 +310,7 @@ impl BlockModel for Small {
                 + 64 * ch,
             level16(split) + 16 * ch,
             last / 4 * 16 + miss + 256 * ch,
+            0,
         ];
         let diff = known[0] as i32 - best;
         let size = magnitude(&mut self.dc, c, ctx, ch, ch, false, diff.unsigned_abs()) as i32;
