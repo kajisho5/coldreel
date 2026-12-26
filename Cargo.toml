@@ -1,0 +1,26 @@
+[package]
+name = "coldreel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "ProResのMOVを、1バイトも変えずに小さくして保管するコマンド"
+license = "MIT"
+repository = "https://github.com/kajisho5/coldreel"
+categories = ["compression", "multimedia::video", "command-line-utilities"]
+keywords = ["prores", "lossless", "archive", "video", "compression"]
+exclude = ["/.github", "/docs"]
+
+[dependencies]
+
+[profile.release]
+panic = "unwind"
+debug = 0
+strip = true
+
+[profile.test]
+opt-level = 2
+
+[profile.prof]
+inherits = "release"
+strip = false
+debug = 1
